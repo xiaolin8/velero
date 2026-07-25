@@ -511,6 +511,8 @@ func TestWaitRestoreExecHook(t *testing.T) {
 	hookFailed, hookErr := true, fmt.Errorf("hook failed")
 	hookTracker3.Add(restoreName3, podNs, podName, container, source, hookName, hook.PhasePre, 0)
 
+	// hookTracker4 has a hook Add()-ed but never Record()-ed, simulating a pod
+	// that never becomes ready or a goroutine that panics before recording.
 	hookTracker4 := hook.NewMultiHookTracker()
 	restoreName4 := "restore4"
 	hookTracker4.Add(restoreName4, "ns", "pod", "con1", "s1", "h1", hook.PhasePre, 0)
@@ -531,7 +533,6 @@ func TestWaitRestoreExecHook(t *testing.T) {
 		hookFailed             bool
 		hookErr                error
 		resourceTimeout        time.Duration
-		expectTimeoutErr       bool
 	}{
 		{
 			name:                   "no restore exec hooks",
@@ -540,6 +541,7 @@ func TestWaitRestoreExecHook(t *testing.T) {
 			expectedHooksAttempted: 0,
 			expectedHooksFailed:    0,
 			expectedHookErrs:       0,
+			resourceTimeout:        30 * time.Second,
 		},
 		{
 			name:                   "1 restore exec hook having been executed",
@@ -548,6 +550,7 @@ func TestWaitRestoreExecHook(t *testing.T) {
 			expectedHooksAttempted: 1,
 			expectedHooksFailed:    0,
 			expectedHookErrs:       0,
+			resourceTimeout:        30 * time.Second,
 		},
 		{
 			name:                   "1 restore exec hook to be executed",
@@ -564,16 +567,20 @@ func TestWaitRestoreExecHook(t *testing.T) {
 			hookName:               hookName,
 			hookFailed:             hookFailed,
 			hookErr:                hookErr,
+			resourceTimeout:        30 * time.Second,
 		},
 		{
-			name:                   "hook never recorded should timeout instead of hanging",
+			// Regression test for https://github.com/velero-io/velero/issues/9744:
+			// a hook that is Add()-ed but never Record()-ed must not block the
+			// finalizer reconciler forever. The wait must time out and the tracker
+			// entry must be deleted so subsequent restores are not blocked.
+			name:                   "hook never recorded times out and cleans up tracker",
 			hookTracker:            hookTracker4,
 			restore:                builder.ForRestore(velerov1api.DefaultNamespace, restoreName4).Result(),
-			expectedHooksAttempted: 0,
+			expectedHooksAttempted: 1,
 			expectedHooksFailed:    0,
 			expectedHookErrs:       1,
-			resourceTimeout:        3 * time.Second,
-			expectTimeoutErr:       true,
+			resourceTimeout:        1 * time.Second,
 		},
 	}
 
@@ -599,11 +606,11 @@ func TestWaitRestoreExecHook(t *testing.T) {
 		}
 
 		errs := ctx.WaitRestoreExecHook()
-		if tc.expectTimeoutErr {
-			assert.NotEmpty(t, errs.Namespaces, "expected timeout error but got none")
-			continue
-		}
 		assert.Len(t, errs.Namespaces, tc.expectedHookErrs)
+
+		// The tracker entry for this restore must always be deleted after
+		// WaitRestoreExecHook returns, so it cannot block subsequent restores.
+		assert.True(t, tc.hookTracker.IsComplete(tc.restore.Name), "tracker entry should be cleaned up after WaitRestoreExecHook returns")
 
 		updated := &velerov1api.Restore{}
 		err := ctx.crClient.Get(t.Context(), crclient.ObjectKey{Namespace: velerov1api.DefaultNamespace, Name: tc.restore.Name}, updated)

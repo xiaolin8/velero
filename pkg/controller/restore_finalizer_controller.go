@@ -633,23 +633,26 @@ func (ctx *finalizerContext) updateVolumeInfos() (errs results.Result) {
 	return errs
 }
 
-// WaitRestoreExecHook waits for restore exec hooks to finish then update the hook execution results
+// WaitRestoreExecHook waits for restore exec hooks to finish then update the hook execution results.
+// It is bounded by ctx.resourceTimeout to avoid blocking the single-threaded finalizer reconciler
+// indefinitely when a hook is added to the tracker but never recorded (e.g. target pod never becomes
+// ready, goroutine panic). On timeout it records an error and proceeds with finalization so the
+// restore converges to a terminal phase instead of hanging in Finalizing*.
 func (ctx *finalizerContext) WaitRestoreExecHook() (errs results.Result) {
 	log := ctx.logger.WithField("restore", ctx.restore.Name)
 	log.Info("Waiting for restore exec hooks starts")
 
-	// Bound the wait by resourceTimeout (the same budget Velero already
-	// applies to other finalizer phases). Previously this poll had no
-	// deadline, so a hook that was registered via Add() but never
-	// recorded as executed left the restore stuck in Finalizing forever
-	// and blocked every other restore on the cluster.
+	// Bound the wait so a leaked/orphaned hook tracker entry cannot block the
+	// finalizer reconciler forever. Fall back to a sane default if unset.
 	timeout := ctx.resourceTimeout
 	if timeout <= 0 {
 		timeout = serverconfig.DefaultResourceTimeout
 	}
-	pollCtx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	err := wait.PollUntilContextCancel(pollCtx, 1*time.Second, true, func(context.Context) (bool, error) {
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), timeout)
+	defer waitCancel()
+
+	// wait for restore exec hooks to finish
+	err := wait.PollUntilContextCancel(waitCtx, 1*time.Second, true, func(context.Context) (bool, error) {
 		log.Debug("Checking the progress of hooks execution")
 		if ctx.multiHookTracker.IsComplete(ctx.restore.Name) {
 			return true, nil
@@ -657,8 +660,14 @@ func (ctx *finalizerContext) WaitRestoreExecHook() (errs results.Result) {
 		return false, nil
 	})
 	if err != nil {
-		errs.Add(ctx.restore.Namespace, err)
-		return errs
+		if errors.Is(err, context.DeadlineExceeded) {
+			log.Warnf("Timed out waiting for restore exec hooks to complete after %s, proceeding with finalization", timeout)
+			errs.Add(ctx.restore.Namespace, fmt.Errorf("timed out waiting for restore exec hooks to complete after %s", timeout))
+		} else {
+			errs.Add(ctx.restore.Namespace, err)
+		}
+		// Do not return early: fall through to update HookStatus and delete the
+		// tracker entry so the reconciler is not blocked on the next restore.
 	}
 	log.Info("Done waiting for restore exec hooks starts")
 
