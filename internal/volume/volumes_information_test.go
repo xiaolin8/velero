@@ -563,6 +563,7 @@ func TestGenerateVolumeInfoFromPVB(t *testing.T) {
 		name                string
 		pvb                 *velerov1api.PodVolumeBackup
 		pod                 *corev1api.Pod
+		pvc                 *corev1api.PersistentVolumeClaim
 		pvMap               map[string]pvcPvInfo
 		expectedVolumeInfos []*BackupVolumeInfo
 	}{
@@ -606,7 +607,7 @@ func TestGenerateVolumeInfoFromPVB(t *testing.T) {
 			},
 		},
 		{
-			name: "Backup doesn't have information for PVC",
+			name: "Backup doesn't have information for PVC in pvMap, but PVC exists in cluster",
 			pvb:  builder.ForPodVolumeBackup("velero", "testPVB").PodName("testPod").PodNamespace("velero").Result(),
 			pod: builder.ForPod("velero", "testPod").Containers(&corev1api.Container{
 				Name: "test",
@@ -626,7 +627,26 @@ func TestGenerateVolumeInfoFromPVB(t *testing.T) {
 					},
 				},
 			).Result(),
-			expectedVolumeInfos: []*BackupVolumeInfo{},
+			pvc: builder.ForPersistentVolumeClaim("velero", "testPVC").
+				StorageClass("testSC").Result(),
+			expectedVolumeInfos: []*BackupVolumeInfo{
+				{
+					PVCName:      "testPVC",
+					PVCNamespace: "velero",
+					BackupMethod: PodVolumeBackup,
+					BackupType:   velerov1api.BackupTypeIncremental,
+					Result:       VolumeResultFailed,
+					PVBInfo: &PodVolumeBackupInfo{
+						PodName:      "testPod",
+						PodNamespace: "velero",
+					},
+					// PVInfo is still populated (with the StorageClassName looked up
+					// from the PVC directly) even when the PV isn't in pvMap.
+					PVInfo: &PVInfo{
+						StorageClassName: "testSC",
+					},
+				},
+			},
 		},
 		{
 			name: "PVB's volume has a PVC with failed phase",
@@ -850,10 +870,13 @@ func TestGenerateVolumeInfoFromPVB(t *testing.T) {
 					}
 				}
 			}
-			if tc.pod != nil {
-				require.NoError(t, volumesInfo.crClient.Create(t.Context(), tc.pod))
-			}
-			volumesInfo.logger = logging.DefaultLogger(logrus.DebugLevel, logging.FormatJSON)
+		if tc.pod != nil {
+			require.NoError(t, volumesInfo.crClient.Create(t.Context(), tc.pod))
+		}
+		if tc.pvc != nil {
+			require.NoError(t, volumesInfo.crClient.Create(t.Context(), tc.pvc))
+		}
+		volumesInfo.logger = logging.DefaultLogger(logrus.DebugLevel, logging.FormatJSON)
 
 			volumesInfo.generateVolumeInfoFromPVB()
 			require.Equal(t, tc.expectedVolumeInfos, volumesInfo.volumeInfos)
