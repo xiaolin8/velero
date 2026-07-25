@@ -535,23 +535,38 @@ func (v *BackupVolumesInformation) generateVolumeInfoFromPVB() {
 			v.logger.WithError(err).Warn("Fail to get PVC from PodVolumeBackup: ", pvb.Name)
 			continue
 		}
-		if pvcName != "" {
-			if pvcPVInfo := v.pvMap.retrieve("", pvcName, pvb.Spec.Pod.Namespace); pvcPVInfo != nil {
-				volumeInfo.PVCName = pvcPVInfo.PVCName
-				volumeInfo.PVCNamespace = pvcPVInfo.PVCNamespace
-				volumeInfo.PVName = pvcPVInfo.PV.Name
-				volumeInfo.PVInfo = &PVInfo{
-					ReclaimPolicy:    string(pvcPVInfo.PV.Spec.PersistentVolumeReclaimPolicy),
-					Labels:           pvcPVInfo.PV.Labels,
-					StorageClassName: pvcPVInfo.PV.Spec.StorageClassName,
-				}
-			} else {
-				v.logger.Warnf("Cannot find info for PVC %s/%s", pvb.Spec.Pod.Namespace, pvcName)
-				continue
-			}
-		} else {
+		if pvcName == "" {
 			v.logger.Debug("The PVB %s doesn't have a corresponding PVC", pvb.Name)
+			tmpVolumeInfos = append(tmpVolumeInfos, volumeInfo)
+			continue
 		}
+
+		// Always populate the PVC name/namespace so the volume can be tracked,
+		// even if the PVB's PV wasn't registered in the pvMap (e.g. kopia/restic
+		// pod volume backups).
+		volumeInfo.PVCName = pvcName
+		volumeInfo.PVCNamespace = pvb.Spec.Pod.Namespace
+
+		pvInfo := &PVInfo{}
+		if pvcPVInfo := v.pvMap.retrieve("", pvcName, pvb.Spec.Pod.Namespace); pvcPVInfo != nil {
+			volumeInfo.PVName = pvcPVInfo.PV.Name
+			pvInfo.ReclaimPolicy = string(pvcPVInfo.PV.Spec.PersistentVolumeReclaimPolicy)
+			pvInfo.Labels = pvcPVInfo.PV.Labels
+			pvInfo.StorageClassName = pvcPVInfo.PV.Spec.StorageClassName
+		} else {
+			// Fall back to querying the PVC directly so that the StorageClassName
+			// (used by the velero.io/storage-classes annotation) is still recorded
+			// for kopia/restic pod volume backups even when the PV isn't in pvMap.
+			pvc := new(corev1api.PersistentVolumeClaim)
+			if err := v.crClient.Get(context.TODO(), kbclient.ObjectKey{Namespace: pvb.Spec.Pod.Namespace, Name: pvcName}, pvc); err != nil {
+				v.logger.WithError(err).Warnf("Fail to get PVC %s/%s from PodVolumeBackup %s", pvb.Spec.Pod.Namespace, pvcName, pvb.Name)
+			} else {
+				if pvc.Spec.StorageClassName != nil {
+					pvInfo.StorageClassName = *pvc.Spec.StorageClassName
+				}
+			}
+		}
+		volumeInfo.PVInfo = pvInfo
 		tmpVolumeInfos = append(tmpVolumeInfos, volumeInfo)
 	}
 	v.volumeInfos = append(v.volumeInfos, tmpVolumeInfos...)
