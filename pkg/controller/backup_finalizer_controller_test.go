@@ -18,6 +18,8 @@ package controller
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -33,20 +35,29 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	kbclient "sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/vmware-tanzu/velero/internal/volume"
 	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
 	"github.com/vmware-tanzu/velero/pkg/builder"
 	"github.com/vmware-tanzu/velero/pkg/features"
 	"github.com/vmware-tanzu/velero/pkg/itemoperation"
 	"github.com/vmware-tanzu/velero/pkg/kuberesource"
 	"github.com/vmware-tanzu/velero/pkg/metrics"
+	persistencemocks "github.com/vmware-tanzu/velero/pkg/persistence/mocks"
 	"github.com/vmware-tanzu/velero/pkg/plugin/clientmgmt"
 	"github.com/vmware-tanzu/velero/pkg/plugin/framework"
+	pluginmocks "github.com/vmware-tanzu/velero/pkg/plugin/mocks"
 	"github.com/vmware-tanzu/velero/pkg/plugin/velero"
 	velerotest "github.com/vmware-tanzu/velero/pkg/test"
 )
 
-func mockBackupFinalizerReconciler(fakeClient kbclient.Client, fakeGlobalClient kbclient.Client, fakeClock *testclocks.FakeClock) (*backupFinalizerReconciler, *fakeBackupper) {
+func mockBackupFinalizerReconciler(
+	fakeClient kbclient.Client,
+	fakeGlobalClient kbclient.Client,
+	fakeClock *testclocks.FakeClock,
+) (*backupFinalizerReconciler, *fakeBackupper, *pluginmocks.Manager, *persistencemocks.BackupStore) {
 	backupper := new(fakeBackupper)
+	pluginManager := new(pluginmocks.Manager)
+	backupStore := new(persistencemocks.BackupStore)
 	return NewBackupFinalizerReconciler(
 		fakeClient,
 		fakeGlobalClient,
@@ -58,8 +69,9 @@ func mockBackupFinalizerReconciler(fakeClient kbclient.Client, fakeGlobalClient 
 		logrus.StandardLogger(),
 		metrics.NewServerMetrics(),
 		10*time.Minute,
-	), backupper
+	), backupper, pluginManager, backupStore
 }
+
 func TestBackupFinalizerReconcile(t *testing.T) {
 	fakeClock := testclocks.NewFakeClock(time.Now())
 	metav1Now := metav1.NewTime(fakeClock.Now())
@@ -75,6 +87,9 @@ func TestBackupFinalizerReconcile(t *testing.T) {
 		expectError         bool
 		expectPhase         velerov1api.BackupPhase
 		expectedCompletedVS int
+		finalVolumeInfos    []*volume.BackupVolumeInfo
+		volumeInfosError    error
+		expectedAnnotations map[string]string
 	}{
 		{
 			name: "Finalizing backup is completed",
@@ -116,11 +131,37 @@ func TestBackupFinalizerReconcile(t *testing.T) {
 			name: "FinalizingPartiallyFailed backup is partially failed",
 			backup: builder.ForBackup(velerov1api.DefaultNamespace, "backup-2").
 				StorageLocation("default").
-				ObjectMeta(builder.WithUID("foo")).
+				ObjectMeta(
+					builder.WithUID("foo"),
+					builder.WithAnnotations(
+						velerov1api.StorageClassesAnnotation,
+						"stale",
+						"example.com/keep",
+						"value",
+					),
+				).
 				StartTimestamp(fakeClock.Now()).
 				Phase(velerov1api.BackupPhaseFinalizingPartiallyFailed).Result(),
 			backupLocation: defaultBackupLocation,
 			expectPhase:    velerov1api.BackupPhasePartiallyFailed,
+			finalVolumeInfos: []*volume.BackupVolumeInfo{
+				{
+					Result: volume.VolumeResultSucceeded,
+					PVInfo: &volume.PVInfo{StorageClassName: "slow"},
+				},
+				{
+					Result: volume.VolumeResultFailed,
+					PVInfo: &volume.PVInfo{StorageClassName: "failed"},
+				},
+				{
+					Result: volume.VolumeResultSucceeded,
+					PVInfo: &volume.PVInfo{StorageClassName: "fast"},
+				},
+			},
+			expectedAnnotations: map[string]string{
+				velerov1api.StorageClassesAnnotation: "fast,slow",
+				"example.com/keep":                   "value",
+			},
 			backupOperations: []*itemoperation.BackupOperation{
 				{
 					Spec: itemoperation.BackupOperationSpec{
@@ -192,6 +233,37 @@ func TestBackupFinalizerReconcile(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "final volume info read failure leaves backup finalizing for retry",
+			backup: builder.ForBackup(velerov1api.DefaultNamespace, "backup-volume-info-error").
+				StorageLocation("default").
+				ObjectMeta(builder.WithUID("foo")).
+				StartTimestamp(fakeClock.Now()).
+				Phase(velerov1api.BackupPhaseFinalizing).
+				Result(),
+			backupLocation:   defaultBackupLocation,
+			volumeInfosError: errors.New("volume info unavailable"),
+			expectError:      true,
+			expectPhase:      velerov1api.BackupPhaseFinalizing,
+			backupOperations: []*itemoperation.BackupOperation{
+				{
+					Spec: itemoperation.BackupOperationSpec{
+						BackupName: "backup-volume-info-error",
+						BackupUID:  "foo",
+						ResourceIdentifier: velero.ResourceIdentifier{
+							GroupResource: kuberesource.PersistentVolumeClaims,
+							Namespace:     "app",
+							Name:          "data",
+						},
+						OperationID: "operation-volume-info-error",
+					},
+					Status: itemoperation.OperationStatus{
+						Phase:   itemoperation.OperationPhaseCompleted,
+						Created: &metav1Now,
+					},
+				},
+			},
+		},
 	}
 
 	for _, test := range tests {
@@ -216,16 +288,33 @@ func TestBackupFinalizerReconcile(t *testing.T) {
 
 			fakeGlobalClient := velerotest.NewFakeControllerRuntimeClient(t, initObjs...)
 
-			reconciler, backupper := mockBackupFinalizerReconciler(fakeClient, fakeGlobalClient, fakeClock)
+			reconciler, backupper, pluginManager, backupStore := mockBackupFinalizerReconciler(fakeClient, fakeGlobalClient, fakeClock)
 			pluginManager.On("CleanupClients").Return(nil)
 			backupStore.On("GetBackupItemOperations", test.backup.Name).Return(test.backupOperations, nil)
-			backupStore.On("GetBackupContents", mock.Anything).Return(io.NopCloser(bytes.NewReader([]byte("hello world"))), nil)
-			backupStore.On("PutBackupContents", mock.Anything, mock.Anything).Return(nil)
-			backupStore.On("PutBackupMetadata", mock.Anything, mock.Anything).Return(nil)
-			backupStore.On("GetBackupVolumeInfos", mock.Anything).Return(nil, nil)
-			backupStore.On("PutBackupVolumeInfos", mock.Anything, mock.Anything).Return(nil)
+			backupStore.On("GetBackupContents", test.backup.Name).Return(io.NopCloser(bytes.NewReader([]byte("hello world"))), nil)
+			backupStore.On("GetBackupVolumeInfos", test.backup.Name).Return(test.finalVolumeInfos, test.volumeInfosError)
 			pluginManager.On("GetBackupItemActionsV2").Return(nil, nil)
-			backupper.On("FinalizeBackup", mock.Anything, mock.Anything, mock.Anything, mock.Anything, framework.BackupItemActionResolverV2{}, mock.Anything, mock.Anything).Return(nil)
+			backupper.On(
+				"FinalizeBackup",
+				mock.Anything,
+				mock.Anything,
+				mock.Anything,
+				mock.Anything,
+				framework.BackupItemActionResolverV2{},
+				mock.Anything,
+			).Return(nil)
+
+			var uploaded *velerov1api.Backup
+			if test.volumeInfosError == nil {
+				backupStore.On("PutBackupMetadata", test.backup.Name, mock.Anything).
+					Run(func(args mock.Arguments) {
+						uploaded = new(velerov1api.Backup)
+						require.NoError(t, json.NewDecoder(args.Get(1).(io.Reader)).Decode(uploaded))
+					}).
+					Return(nil)
+				backupStore.On("PutBackupContents", test.backup.Name, mock.Anything).Return(nil)
+			}
+
 			_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: test.backup.Namespace, Name: test.backup.Name}})
 			gotErr := err != nil
 			assert.Equal(t, test.expectError, gotErr)
@@ -239,6 +328,17 @@ func TestBackupFinalizerReconcile(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, test.expectPhase, backupAfter.Status.Phase)
 			assert.Equal(t, test.expectedCompletedVS, backupAfter.Status.CSIVolumeSnapshotsCompleted)
+			assert.Equal(t, test.expectedAnnotations, backupAfter.Annotations)
+			if test.volumeInfosError == nil {
+				require.NotNil(t, uploaded)
+				assert.Equal(t, test.expectedAnnotations, uploaded.Annotations)
+			} else {
+				backupStore.AssertNotCalled(t, "PutBackupMetadata", mock.Anything, mock.Anything)
+				backupStore.AssertNotCalled(t, "PutBackupContents", mock.Anything, mock.Anything)
+			}
+			backupper.AssertExpectations(t)
+			pluginManager.AssertExpectations(t)
+			backupStore.AssertExpectations(t)
 		})
 	}
 }

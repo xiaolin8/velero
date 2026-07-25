@@ -281,6 +281,11 @@ type PVInfo struct {
 
 	// The PV's labels should be kept after recreation.
 	Labels map[string]string `json:"labels"`
+
+	// StorageClassName of the PV's bound PVC. It is recorded so that users
+	// can figure out which StorageClass a backed-up volume uses without
+	// extracting the PVC from the backup tarball.
+	StorageClassName string `json:"storageClassName,omitempty"`
 }
 
 // BackupVolumesInformation contains the information needs by generating
@@ -358,8 +363,9 @@ func (v *BackupVolumesInformation) generateVolumeInfoForSkippedPV() {
 				Skipped:           true,
 				SkippedReason:     skippedReason,
 				PVInfo: &PVInfo{
-					ReclaimPolicy: string(pvcPVInfo.PV.Spec.PersistentVolumeReclaimPolicy),
-					Labels:        pvcPVInfo.PV.Labels,
+					ReclaimPolicy:    string(pvcPVInfo.PV.Spec.PersistentVolumeReclaimPolicy),
+					Labels:           pvcPVInfo.PV.Labels,
+					StorageClassName: pvcPVInfo.PV.Spec.StorageClassName,
 				},
 			}
 			tmpVolumeInfos = append(tmpVolumeInfos, volumeInfo)
@@ -394,8 +400,9 @@ func (v *BackupVolumesInformation) generateVolumeInfoForVeleroNativeSnapshot() {
 				Result:             volumeResult,
 				NativeSnapshotInfo: newNativeSnapshotInfo(nativeSnapshot),
 				PVInfo: &PVInfo{
-					ReclaimPolicy: string(pvcPVInfo.PV.Spec.PersistentVolumeReclaimPolicy),
-					Labels:        pvcPVInfo.PV.Labels,
+					ReclaimPolicy:    string(pvcPVInfo.PV.Spec.PersistentVolumeReclaimPolicy),
+					Labels:           pvcPVInfo.PV.Labels,
+					StorageClassName: pvcPVInfo.PV.Spec.StorageClassName,
 				},
 			}
 			tmpVolumeInfos = append(tmpVolumeInfos, volumeInfo)
@@ -483,8 +490,9 @@ func (v *BackupVolumesInformation) generateVolumeInfoForCSIVolumeSnapshot() {
 					VolumeGroupSnapshotHandle: volumeGroupSnapshotHandle,
 				},
 				PVInfo: &PVInfo{
-					ReclaimPolicy: string(pvcPVInfo.PV.Spec.PersistentVolumeReclaimPolicy),
-					Labels:        pvcPVInfo.PV.Labels,
+					ReclaimPolicy:    string(pvcPVInfo.PV.Spec.PersistentVolumeReclaimPolicy),
+					Labels:           pvcPVInfo.PV.Labels,
+					StorageClassName: pvcPVInfo.PV.Spec.StorageClassName,
 				},
 			}
 
@@ -533,8 +541,9 @@ func (v *BackupVolumesInformation) generateVolumeInfoFromPVB() {
 				volumeInfo.PVCNamespace = pvcPVInfo.PVCNamespace
 				volumeInfo.PVName = pvcPVInfo.PV.Name
 				volumeInfo.PVInfo = &PVInfo{
-					ReclaimPolicy: string(pvcPVInfo.PV.Spec.PersistentVolumeReclaimPolicy),
-					Labels:        pvcPVInfo.PV.Labels,
+					ReclaimPolicy:    string(pvcPVInfo.PV.Spec.PersistentVolumeReclaimPolicy),
+					Labels:           pvcPVInfo.PV.Labels,
+					StorageClassName: pvcPVInfo.PV.Spec.StorageClassName,
 				}
 			} else {
 				v.logger.Warnf("Cannot find info for PVC %s/%s", pvb.Spec.Pod.Namespace, pvcName)
@@ -636,8 +645,9 @@ func (v *BackupVolumesInformation) generateVolumeInfoFromDataUpload() {
 					Phase:        dataUpload.Status.Phase,
 				},
 				PVInfo: &PVInfo{
-					ReclaimPolicy: string(pvcPVInfo.PV.Spec.PersistentVolumeReclaimPolicy),
-					Labels:        pvcPVInfo.PV.Labels,
+					ReclaimPolicy:    string(pvcPVInfo.PV.Spec.PersistentVolumeReclaimPolicy),
+					Labels:           pvcPVInfo.PV.Labels,
+					StorageClassName: pvcPVInfo.PV.Spec.StorageClassName,
 				},
 			}
 

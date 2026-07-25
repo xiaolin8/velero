@@ -18,6 +18,7 @@ package controller
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"reflect"
@@ -43,6 +44,7 @@ import (
 	kbclient "sigs.k8s.io/controller-runtime/pkg/client"
 	fakeClient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	"github.com/vmware-tanzu/velero/internal/volume"
 	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
 	pkgbackup "github.com/vmware-tanzu/velero/pkg/backup"
 	"github.com/vmware-tanzu/velero/pkg/builder"
@@ -100,6 +102,59 @@ func defaultBackup() *builder.BackupBuilder {
 
 func namedBackup(name string) *builder.BackupBuilder {
 	return builder.ForBackup(velerov1api.DefaultNamespace, name).Phase(velerov1api.BackupPhaseReadyToStart)
+}
+
+func TestPersistBackupUpdatesStorageClassesAnnotation(t *testing.T) {
+	request := &pkgbackup.Request{
+		Backup:           builder.ForBackup("velero", "backup").Result(),
+		BackedUpItems:    pkgbackup.NewBackedUpItemsMap(),
+		SkippedPVTracker: pkgbackup.NewSkipPVTracker(),
+	}
+	request.VolumesInformation.Init()
+	request.VolumesInformation.InsertPVMap(
+		*builder.ForPersistentVolume("pv-1").
+			StorageClass("fast").
+			ClaimRef("app", "data").
+			Result(),
+		"data",
+		"app",
+	)
+	request.VolumeSnapshots.Add(&volume.Snapshot{
+		Spec: volume.SnapshotSpec{
+			BackupName:           request.Name,
+			PersistentVolumeName: "pv-1",
+		},
+		Status: volume.SnapshotStatus{Phase: volume.SnapshotPhaseCompleted},
+	})
+
+	var uploaded *velerov1api.Backup
+	backupStore := new(persistencemocks.BackupStore)
+	backupStore.On("PutBackup", mock.Anything).
+		Run(func(args mock.Arguments) {
+			info := args.Get(0).(persistence.BackupInfo)
+			uploaded = new(velerov1api.Backup)
+			require.NoError(t, json.NewDecoder(info.Metadata).Decode(uploaded))
+		}).
+		Return(nil)
+
+	errs := persistBackup(
+		request,
+		nil,
+		nil,
+		backupStore,
+		nil,
+		nil,
+		nil,
+		nil,
+		velerotest.NewFakeControllerRuntimeClient(t),
+		logrus.StandardLogger(),
+	)
+
+	require.Empty(t, errs)
+	require.NotNil(t, uploaded)
+	assert.Equal(t, "fast", request.Annotations[velerov1api.StorageClassesAnnotation])
+	assert.Equal(t, "fast", uploaded.Annotations[velerov1api.StorageClassesAnnotation])
+	backupStore.AssertExpectations(t)
 }
 
 func TestProcessBackupNonProcessedItems(t *testing.T) {
@@ -378,7 +433,7 @@ func Test_prepareBackupRequest_BackupStorageLocation(t *testing.T) {
 		},
 		{
 			name:                             "BackupLocation is specified in backup CR'spec and it can't be found in ApiServer",
-			backup:                           defaultBackup().Result(),
+			backup:                           defaultBackup().ObjectMeta(builder.WithAnnotations(velerov1api.StorageClassesAnnotation, "stale")).Result(),
 			backupLocationNameInBackup:       "test-backup-location",
 			backupLocationInAPIServer:        nil,
 			defaultBackupLocationInAPIServer: nil,
@@ -453,6 +508,7 @@ func Test_prepareBackupRequest_BackupStorageLocation(t *testing.T) {
 				}
 				assert.Equal(t, test.expectedValidationError, res.Status.ValidationErrors[0])
 			}
+			assert.NotContains(t, res.Annotations, velerov1api.StorageClassesAnnotation)
 		})
 	}
 }
@@ -1133,7 +1189,7 @@ func TestProcessBackupCompletions(t *testing.T) {
 		},
 		{
 			name:                     "error when checking if backup exists will cause backup to fail",
-			backup:                   defaultBackup().Result(),
+			backup:                   defaultBackup().ObjectMeta(builder.WithAnnotations(velerov1api.StorageClassesAnnotation, "stale")).Result(),
 			existenceCheckError:      errors.New("Backup already exists in object storage"),
 			backupLocation:           defaultBackupLocation,
 			defaultVolumesToFsBackup: true,

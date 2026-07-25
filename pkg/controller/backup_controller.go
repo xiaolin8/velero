@@ -380,6 +380,11 @@ func (b *backupReconciler) prepareBackupRequest(ctx context.Context, backup *vel
 		BackedUpItems:    pkgbackup.NewBackedUpItemsMap(),
 		WorkerPool:       pkgbackup.StartItemBlockWorkerPool(ctx, b.itemBlockWorkerCount, logger),
 	}
+	// This annotation is controller-owned. Remove any user-supplied or stale
+	// value before validation, then populate it from observed successful volume
+	// results when the backup is persisted.
+	delete(request.Annotations, velerov1api.StorageClassesAnnotation)
+
 	request.VolumesInformation.Init()
 
 	// set backup major version - deprecated, use Status.FormatVersion
@@ -916,11 +921,6 @@ func persistBackup(backup *pkgbackup.Request,
 	logger logrus.FieldLogger,
 ) []error {
 	persistErrs := []error{}
-	backupJSON := new(bytes.Buffer)
-
-	if err := encode.To(backup.Backup, "json", backupJSON); err != nil {
-		persistErrs = append(persistErrs, errors.Wrap(err, "error encoding backup"))
-	}
 
 	// Velero-native volume snapshots (as opposed to CSI ones)
 	nativeVolumeSnapshots, errs := encode.ToJSONGzip(backup.VolumeSnapshots.Get(), "native volumesnapshots list")
@@ -956,13 +956,21 @@ func persistBackup(backup *pkgbackup.Request,
 
 	backup.FillVolumesInformation()
 
-	volumeInfoJSON, errs := encode.ToJSONGzip(backup.VolumesInformation.Result(
+	volumeInfos := backup.VolumesInformation.Result(
 		csiVolumeSnapshots,
 		csiVolumeSnapshotContents,
 		csiVolumeSnapshotClasses,
 		crClient,
 		logger,
-	), "backup volumes information")
+	)
+	updateBackupStorageClassesAnnotation(backup.Backup, volumeInfos)
+
+	backupJSON := new(bytes.Buffer)
+	if err := encode.To(backup.Backup, "json", backupJSON); err != nil {
+		persistErrs = append(persistErrs, errors.Wrap(err, "error encoding backup"))
+	}
+
+	volumeInfoJSON, errs := encode.ToJSONGzip(volumeInfos, "backup volumes information")
 	if errs != nil {
 		persistErrs = append(persistErrs, errs...)
 	}
