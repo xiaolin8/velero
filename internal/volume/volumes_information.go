@@ -388,12 +388,18 @@ type PVInfo struct {
 	// VolumeHandle is the CSI volume handle of the PV, identifying the underlying
 	// volume independently of the PV name. Empty for non-CSI volumes.
 	VolumeHandle string `json:"volumeHandle,omitempty"`
+
+	// StorageClassName of the PV's bound PVC. It is recorded so that users
+	// can figure out which StorageClass a backed-up volume uses without
+	// extracting the PVC from the backup tarball.
+	StorageClassName string `json:"storageClassName,omitempty"`
 }
 
 func newPVInfo(pv *corev1api.PersistentVolume) *PVInfo {
 	info := &PVInfo{
-		ReclaimPolicy: string(pv.Spec.PersistentVolumeReclaimPolicy),
-		Labels:        pv.Labels,
+		ReclaimPolicy:    string(pv.Spec.PersistentVolumeReclaimPolicy),
+		Labels:           pv.Labels,
+		StorageClassName: pv.Spec.StorageClassName,
 	}
 	if pv.Spec.CSI != nil {
 		info.VolumeHandle = pv.Spec.CSI.VolumeHandle

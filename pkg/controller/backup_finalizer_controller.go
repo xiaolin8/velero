@@ -233,6 +233,13 @@ func (r *backupFinalizerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			log.WithError(err).Error("error finalizing Backup")
 			return ctrl.Result{}, errors.WithStack(err)
 		}
+
+		finalVolumeInfos, err := backupStore.GetBackupVolumeInfos(backup.Name)
+		if err != nil {
+			log.WithError(err).Error("error getting finalized backup volume information")
+			return ctrl.Result{}, errors.Wrap(err, "error getting finalized backup volume information")
+		}
+		updateBackupStorageClassesAnnotation(backup, finalVolumeInfos)
 	}
 	backupScheduleName := backupRequest.GetLabels()[velerov1api.ScheduleNameLabel]
 

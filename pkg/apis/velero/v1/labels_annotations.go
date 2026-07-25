@@ -85,6 +85,10 @@ const (
 	// backup, so that `velero backup describe` can surface it.
 	GlobalBackupVolumePolicyConfigMapAnnotation = "velero.io/global-backup-volume-policy-configmap"
 
+	// StorageClassesAnnotation records the sorted, comma-separated StorageClass
+	// names used by PVC volumes whose data backup succeeded.
+	StorageClassesAnnotation = "velero.io/storage-classes"
+
 	// AsyncOperationIDLabel is the label key used to identify the async operation ID
 	AsyncOperationIDLabel = "velero.io/async-operation-id"
 
