@@ -90,7 +90,12 @@ func (p *JSONPatcher) applyPatch(u *unstructured.Unstructured) ([]byte, error) {
 		return nil, fmt.Errorf("error in marshaling object %s", err.Error())
 	}
 
-	return jsonPatch.Apply(objBytes)
+	applyOptions := jsonpatch.NewApplyOptions()
+	// Resource modifier rules commonly remove optional labels, annotations or
+	// fields that may not exist on every object. Treat a missing remove target
+	// as a no-op instead of failing the restore item.
+	applyOptions.AllowMissingPathOnRemove = true
+	return jsonPatch.ApplyWithOptions(objBytes, applyOptions)
 }
 
 func (p *JSONPatcher) patchArrayToByteArray() []byte {

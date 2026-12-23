@@ -2011,6 +2011,8 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 				if patchBytes == nil {
 					// In-cluster and desired state are the same, so move on to
 					// the next item.
+					itemStatus.action = ItemRestoreResultSkipped
+					ctx.restoredItems[itemKey] = itemStatus
 					return warnings, errs, itemExists
 				}
 
@@ -2077,6 +2079,9 @@ func (ctx *restoreContext) restoreItem(obj *unstructured.Unstructured, groupReso
 			warningsFromUpdate, errsFromUpdate := ctx.updateBackupRestoreLabels(fromCluster, obj, namespace, resourceClient)
 			warnings.Merge(&warningsFromUpdate)
 			errs.Merge(&errsFromUpdate)
+		} else {
+			itemStatus.action = ItemRestoreResultSkipped
+			ctx.restoredItems[itemKey] = itemStatus
 		}
 
 		restoreLogger.Infof("Restore of %s skipped: it already exists in the cluster and is the same as the backed up version", obj.GetName())
